@@ -13,6 +13,8 @@ Emulated robot behaviour (direct torque mode 9, see the GDK direct torque docs):
   - a frame without exactly the 14 arm joints or with a non-finite torque is rejected with
     ValueError (kInvalidInput), as by the real binding;
   - URDF joint limits act as hard stops.
+  - move_arm_joint (planned joint move, control modes 1 and 3 only) jumps straight to the target
+    and returns; a target outside the URDF limits is rejected with RuntimeError.
 Environment: G2_FAKE_URDF (default: the package's urdf/genie_g2_crs_omnipicker.urdf), G2_FAKE_FRICTION (viscous friction, Nm*s/rad, default 0.5),
              G2_FAKE_INITIAL_POSE (14 comma-separated rad, default all 0 clamped to limits).
 
@@ -131,6 +133,28 @@ class Robot:
     def wait_control_mode(self, mode, timeout_ms):
         if self._mode != mode:
             raise TimeoutError("wait_control_mode timed out")
+        return 0
+
+    # ---- planned joint position move (modes 1 and 3) ----
+    def move_arm_joint(self, positions, velocities, control_group):
+        """Blocking planned move of the arms (14 values in ARMS order); the fake just jumps."""
+        np = self._np
+        if self._mode not in (1, 3):
+            raise RuntimeError(f"move_arm_joint: control mode {self._mode} not supported")
+        target = np.array([float(p) for p in positions])
+        if (len(target) != len(ARMS) or len(velocities) != len(ARMS)
+                or control_group not in (0, 1, 2) or not np.all(np.isfinite(target))):
+            raise RuntimeError("move_arm_joint failed: invalid input")
+        lo = self._model.lowerPositionLimit[self._iq]
+        hi = self._model.upperPositionLimit[self._iq]
+        if np.any((lo < hi) & ((target < lo) | (target > hi))):
+            raise RuntimeError("move_arm_joint failed: target outside the joint limits")
+        arms = {0: slice(0, 7), 1: slice(7, 14), 2: slice(0, 14)}[control_group]
+        with self._lock:
+            self._q[self._iq[arms]] = target[arms]
+            self._v[:] = 0.0
+            self._held = self._gravity()
+            self._applied = self._held.copy()
         return 0
 
     # ---- torque stream (mode 9) ----

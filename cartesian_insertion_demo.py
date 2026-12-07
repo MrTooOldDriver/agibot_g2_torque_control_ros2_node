@@ -5,8 +5,20 @@ Extends cartesian_torque_control_demo.py, which must sit in the same directory t
 joint_torque_demo.py. It imports that script's dynamics model (TCP kinematics) and joint limit
 reading, follows its Cartesian spring-damper, joint limit wall, guards and mode-9 lifecycle
 (remember the control mode, switch to mode 9, run robot.joint_torque_control(callback), restore
-the mode), and adds the gripper, a triangle of virtual points that holds the gripper orientation,
-and a task sequence.
+the mode), and adds a start-pose move in joint position control, the gripper, a triangle of
+virtual points that holds the gripper orientation, and a task sequence.
+
+Start pose (START_POSE): before the torque task, the script can move the arms to a set joint pose
+with the robot's own joint position control (control mode 1, robot.move_arm_joint: a move planned
+by the robot at START_POSE_SPEED). It refuses a pose within LIMIT_ZONE of a joint limit, prints
+the move and waits for Enter (WAIT_FOR_ENTER), switches to mode 1 and moves. It then checks that
+every joint ends within START_POSE_TOL of the pose and at rest, and switches back to the previous
+control mode, which holds the arms there. An arm whose START_POSE is None is not moved; a "hold" arm
+can be moved too. At every start the script prints the current arm joints in the form START_POSE
+takes, so a pose set by hand (drag the arm with the wrist button) can be pasted in.
+The move is one blocking GDK call, so Ctrl+C cannot stop it: Ctrl+C takes effect when the move
+ends, and the script then exits in the previous mode. To stop the move itself, use the robot's
+emergency stop.
 
 Each arm runs in the mode set in ARM_MODE:
   "insert"  The task, all inside one torque stream (the arm is never left at zero torque):
@@ -19,7 +31,8 @@ Each arm runs in the mode set in ARM_MODE:
                         MOVE_TIME s. With END_ROTATION = 0 it only translates, so the gripper keeps
                         its orientation.
               4. hold   The gripper is held at the end pose, closed, until Ctrl+C.
-            The start pose is where the gripper is when the script starts. The end pose is
+            The start pose is where the gripper is when the torque task starts: after the
+            START_POSE move, or where it was when the script started. The end pose is
             END_OFFSET from it (or END_POSITION), turned by END_ROTATION.
   "hold"    As in cartesian_torque_control_demo.py: joint impedance at the start pose. Its gripper
             is never commanded.
@@ -89,8 +102,8 @@ On every stop (Ctrl+C, SIGTERM, a safety abort or an error) the script sends a l
 the torque stream, and restores the previous control mode, which holds the arms where they are.
 The gripper keeps its last target, so a closed gripper stays closed on the part.
 
-Run from this directory, in a terminal (Enter needs a tty unless WAIT_FOR_ENTER = False). Edit
-END_OFFSET for your task first. The robot moves, so keep the area around it clear:
+Run from this directory, in a terminal (Enter needs a tty unless WAIT_FOR_ENTER = False). Set
+START_POSE and END_OFFSET for your task first. The robot moves, so keep the area around it clear:
   python3 cartesian_insertion_demo.py [urdf_path]
 Without urdf_path it uses the default of joint_torque_demo.py (genie_g2_crs_omnipicker.urdf).
 """
@@ -99,7 +112,9 @@ import os
 import select
 import signal
 import sys
+import termios
 import threading
+import time
 
 import agibot_gdk as gdk
 import numpy as np
@@ -114,6 +129,16 @@ from joint_torque_demo import (ARMS, DEFAULT_URDF, DT, KD, KP, MAX_STEP_NM, MAX_
 
 # ---- What each arm does: "insert" (the task) or "hold" (start pose, gripper untouched). ----
 ARM_MODE = {"left": "insert", "right": "hold"}
+
+# ---- Start pose: a joint position control move (mode 1) before the torque task. ----
+# 7 joint angles (rad, joints 1 to 7) per arm, or None to leave that arm where it is. The script
+# prints the current angles in this form at every start: set the pose by hand, run the script
+# once, and paste them here.
+START_POSE = {"left": None, "right": None}
+START_POSE_SPEED = 0.2   # rad/s, joint speed of the planned move (robot.move_arm_joint)
+START_POSE_TOL = 0.02    # rad, refuse to go on if a joint ends farther than this from START_POSE
+START_POSE_SETTLE = 3.0  # s, wait at most this long for the arms to reach the pose and rest
+REST_VEL = 0.05          # rad/s, the arms rest when every arm joint is slower than this
 
 # ---- Task: edit END_OFFSET (or END_POSITION) for your insertion before the first run. ----
 # End pose: an offset (m) of the triangle centre in base_link axes (x forward, y left, z up) from
@@ -170,9 +195,11 @@ MAX_END_OFFSET = 0.30    # m, refuse an end pose farther than this from the star
 MAX_END_ROTATION = 0.5   # rad, refuse a larger END_ROTATION
 MAX_TCP_SPEED = 0.10     # m/s, refuse a move whose peak reference speed is higher
 MAX_ROT_SPEED = 0.5      # rad/s, the same for the rotation (end rotation and levelling)
+MAX_START_POSE_SPEED = 0.5  # rad/s, refuse a faster START_POSE_SPEED
 STATUS_EVERY = 2000      # frames between status lines (also printed at every step)
 
 MODES = ("insert", "hold")
+MODE_JOINT_POSITION = 1  # control mode of the START_POSE move (joint position control)
 FINGER_AXIS = np.array([1.0, 0.0, 0.0])    # flange axis the omnipicker fingers open along (URDF)
 GRIPPER_AXIS = np.array([0.0, 0.0, 1.0])   # flange axis pointing along the gripper (URDF)
 
@@ -321,6 +348,132 @@ def restore_mode(robot, mode):
     return True
 
 
+def wait_for_enter(prompt):
+    """Print prompt and wait for Enter in the terminal; False on Ctrl+C / SIGTERM or EOF.
+
+    Polls the raw fd like read_enter, so Ctrl+C is seen within 0.2 s (input() would not return).
+    """
+    fd = sys.stdin.fileno()
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)   # a line typed before the prompt does not count
+    except termios.error:
+        pass
+    print(prompt, flush=True)
+    while not stop_requested:
+        if select.select([fd], [], [], 0.2)[0]:
+            return bool(os.read(fd, 1024))
+    return False
+
+
+def settle(robot, dyn, target, timeout):
+    """Poll the joint states until the arms rest (every arm joint slower than REST_VEL) and, with
+    a target, every arm joint is within START_POSE_TOL of it. Gives up after timeout s or on
+    Ctrl+C / SIGTERM.
+
+    Returns (q, ok, why): the 14 arm joints of the last read (None if it misses one), whether they
+    settled, and if not, why (position error and speed).
+    """
+    t_end = time.monotonic() + timeout
+    while True:
+        cur = dyn.read(robot.get_joint_states())
+        if cur is None:
+            return None, False, "a frame misses an arm joint"
+        q, dq = cur[0], cur[1]
+        vmax = float(np.max(np.abs(dq)))
+        err = 0.0 if target is None else float(np.max(np.abs(q - target)))
+        if vmax < REST_VEL and err <= START_POSE_TOL:
+            return q, True, ""
+        if stop_requested or time.monotonic() > t_end:
+            why = f"largest joint speed {vmax:.3f} rad/s (rest below {REST_VEL})"
+            if target is not None:
+                why = f"largest joint error {err:.3f} rad (tolerance {START_POSE_TOL}), {why}"
+            return q, False, why
+        time.sleep(0.02)
+
+
+def move_to_start_pose(robot, dyn, q_now, q_lo, q_hi, old_mode):
+    """Move the arms to START_POSE in joint position control (mode 1), then restore old_mode.
+
+    q_now: the 14 arm joints measured before the move, for the printout. Returns None when the
+    arms are at the start pose, at rest and back in old_mode, otherwise the exit code (0 after
+    Ctrl+C / SIGTERM). Every path that left old_mode restores it.
+    """
+    moved = [s for s in SIDES if START_POSE[s] is not None]
+    pose = {s: np.asarray(START_POSE[s], float) for s in moved}
+    near = []
+    for side in moved:   # only the arms that move: the others keep their pose
+        sl = SIDES[side][2]
+        dist = np.minimum(pose[side] - q_lo[sl], q_hi[sl] - pose[side])
+        near += [f"{ARMS[sl.start + k]} {pose[side][k]:+.3f} rad ({dist[k]:+.3f} from its limit)"
+                 for k in range(7) if dist[k] < LIMIT_ZONE]
+    if near:
+        print(f"START_POSE puts {near} within LIMIT_ZONE={LIMIT_ZONE} rad of a joint limit (or "
+              "past it); the limit wall would push them at the start of the torque task. Not "
+              "moving", file=sys.stderr)
+        return 1
+    largest = 0.0
+    for side in moved:
+        sl = SIDES[side][2]
+        change = float(np.max(np.abs(pose[side] - q_now[sl])))
+        largest = max(largest, change)
+        print(f"{side} arm start pose: {fmt(q_now[sl])} -> {fmt(pose[side])} rad, largest change "
+              f"{change:.3f} rad")
+    print(f"start-pose move: joint position control (mode {MODE_JOINT_POSITION}) at "
+          f"{START_POSE_SPEED} rad/s, about {largest / START_POSE_SPEED:.1f} s. Ctrl+C "
+          "cannot stop it once it runs (the robot's emergency stop can)")
+    if ((WAIT_FOR_ENTER and not wait_for_enter("press Enter to move to the start pose (Ctrl+C "
+                                               "quits)"))
+            or stop_requested):
+        print("stopped before the start-pose move")
+        return 0
+    rc = None
+    try:
+        robot.set_control_mode(MODE_JOINT_POSITION)
+        robot.wait_control_mode(MODE_JOINT_POSITION, 500)
+        # All 14 arm joints with control_group 2 (both arms), the form the GDK docs give. An arm
+        # without a START_POSE gets its angles read now, after the Enter, so it stays where it is.
+        cur = dyn.read(robot.get_joint_states())
+        if cur is None:
+            raise RuntimeError("the frame misses an arm joint")
+        target = cur[0].copy()
+        for side in moved:
+            target[SIDES[side][2]] = pose[side]
+        if not stop_requested:
+            print("moving to the start pose", flush=True)
+            robot.move_arm_joint([float(x) for x in target],
+                                 [float(START_POSE_SPEED)] * len(ARMS), 2)
+            q, ok, why = settle(robot, dyn, target, START_POSE_SETTLE)
+        if stop_requested:
+            print("stopped after the start-pose move")
+            rc = 0
+        elif not ok:
+            print(f"the arms did not settle at the start pose within {START_POSE_SETTLE} s: "
+                  f"{why}; not starting", file=sys.stderr)
+            rc = 1
+        else:
+            print(f"start pose reached: largest joint error {np.max(np.abs(q - target)):.4f} rad")
+    except (AttributeError, TimeoutError, ValueError, RuntimeError) as e:
+        print(f"start-pose move failed: {e!r}; not starting", file=sys.stderr)
+        rc = 1
+    finally:
+        if not restore_mode(robot, old_mode):
+            rc = 2
+    if rc is not None:
+        return rc
+    # The previous mode now holds the arms: wait for any motion from the switch to die down, so
+    # that the start read below and the first torque frame agree (START_MISMATCH).
+    q, ok, why = settle(robot, dyn, None, START_POSE_SETTLE)
+    if stop_requested:
+        return 0
+    if not ok:
+        print(f"the arms do not come to rest in control mode {old_mode} after the start-pose "
+              f"move ({why}); not starting", file=sys.stderr)
+        return 1
+    print(f"in control mode {old_mode}: largest joint error {np.max(np.abs(q - target)):.4f} "
+          "rad from the start pose")
+    return None
+
+
 def check_settings(task):
     """Problems with the settings above, as messages (empty if none)."""
     problems = []
@@ -342,6 +495,22 @@ def check_settings(task):
                         "the corners of the triangle)")
     if K_TIP == 0 or MAX_TIP_FORCE == 0:
         problems.append("K_TIP and MAX_TIP_FORCE must be > 0, or the orientation is not held")
+    if set(START_POSE) != set(SIDES):
+        problems.append("START_POSE must have the keys 'left' and 'right'")
+    for side, pose in START_POSE.items():
+        if pose is None:
+            continue
+        try:
+            values = np.asarray(pose, float)
+        except (TypeError, ValueError):
+            values = np.array([np.nan])
+        if values.shape != (7,) or not np.all(np.isfinite(values)):
+            problems.append(f"START_POSE[{side!r}] must be None or 7 finite joint angles (rad)")
+    if not 0 < START_POSE_SPEED <= MAX_START_POSE_SPEED:
+        problems.append(f"need 0 < START_POSE_SPEED <= MAX_START_POSE_SPEED="
+                        f"{MAX_START_POSE_SPEED} rad/s")
+    if START_POSE_TOL <= 0 or START_POSE_SETTLE <= 0 or REST_VEL <= 0:
+        problems.append("need START_POSE_TOL, START_POSE_SETTLE and REST_VEL > 0")
     if WAIT_FOR_ENTER and not sys.stdin.isatty():
         problems.append("WAIT_FOR_ENTER needs a terminal (stdin is not a tty): run it in a "
                         "terminal, or set WAIT_FOR_ENTER = False for timed steps")
@@ -390,20 +559,6 @@ def run(robot, urdf):
     print(f"urdf: {urdf}")
     dyn = InsertionArmDynamics(urdf)
 
-    # ---- Start pose. get_joint_states is a plain state read, usable in any mode. ----
-    start_state = robot.get_joint_states()
-    start = dyn.read(start_state)
-    if start is None:
-        print("the frame misses an arm joint", file=sys.stderr)
-        return 1
-    q_start, _, qf_start, _ = start
-    names = {s["name"] for s in start_state["states"]}
-    missing = [n for n in dyn.waist if n not in names]
-    if missing:
-        print(f"warning: the joint states miss the waist joints {missing}; the model takes them "
-              "as 0, so the gripper pose and the end pose are off if the waist is not at 0",
-              file=sys.stderr)
-
     # ---- Joint limits and the wall. ----
     q_lo, q_hi = joint_limits(robot, dyn)
     k_wall, d_wall = LIMIT_K_SCALE * KP, LIMIT_D_SCALE * KD
@@ -424,6 +579,41 @@ def run(robot, urdf):
                   "MAX_FORCE, MAX_TIP_FORCE, TRIANGLE_SIDE or VIRTUAL_LINK_LENGTH, or raise "
                   "LIMIT_K_SCALE", file=sys.stderr)
             return 1
+
+    # ---- Remember the control mode so it can be restored at the end. Read before the
+    # start-pose move, which leaves it and comes back to it. ----
+    old_mode = robot.get_motion_control_status().control_mode
+    if old_mode == MODE_JOINT_TORQUE:
+        print("robot is already in mode 9 (a previous run did not exit cleanly?), "
+              "cannot tell which mode to restore", file=sys.stderr)
+        return 1
+    print(f"old control mode: {old_mode}")
+
+    # ---- Start-pose move, joint position control (mode 1). Before every start read below. ----
+    now = dyn.read(robot.get_joint_states())
+    if now is None:
+        print("the frame misses an arm joint", file=sys.stderr)
+        return 1
+    print("current arm joints (rad), in the form START_POSE takes: "
+          + ", ".join(f'"{side}": {fmt(now[0][sl])}' for side, (_, _, sl) in SIDES.items()))
+    if any(START_POSE[s] is not None for s in SIDES):
+        rc = move_to_start_pose(robot, dyn, now[0], q_lo, q_hi, old_mode)
+        if rc is not None:
+            return rc
+
+    # ---- Start pose. get_joint_states is a plain state read, usable in any mode. ----
+    start_state = robot.get_joint_states()
+    start = dyn.read(start_state)
+    if start is None:
+        print("the frame misses an arm joint", file=sys.stderr)
+        return 1
+    q_start, _, qf_start, _ = start
+    names = {s["name"] for s in start_state["states"]}
+    missing = [n for n in dyn.waist if n not in names]
+    if missing:
+        print(f"warning: the joint states miss the waist joints {missing}; the model takes them "
+              "as 0, so the gripper pose and the end pose are off if the waist is not at 0",
+              file=sys.stderr)
     dist_start = np.minimum(q_start - q_lo, q_hi - q_start)
     for side, (_, _, sl) in SIDES.items():
         print(f"{side} arm, distance to the nearest joint limit (rad): "
@@ -526,13 +716,12 @@ def run(robot, urdf):
           + ("Enter starts the close and the move" if WAIT_FOR_ENTER else
              f"timed steps (open {OPEN_WAIT} s)"))
 
-    # ---- Remember the control mode so it can be restored at the end. ----
-    old_mode = robot.get_motion_control_status().control_mode
-    if old_mode == MODE_JOINT_TORQUE:
-        print("robot is already in mode 9 (a previous run did not exit cleanly?), "
-              "cannot tell which mode to restore", file=sys.stderr)
+    # ---- The mode to restore was read before the start-pose move: it must not have changed. ----
+    mode_now = robot.get_motion_control_status().control_mode
+    if mode_now != old_mode:
+        print(f"the control mode changed from {old_mode} to {mode_now} since the script started; "
+              "not starting", file=sys.stderr)
         return 1
-    print(f"old control mode: {old_mode}")
 
     # ---- Task sequence. Steps advance on time (and Enter), never on gripper feedback. ----
     levelling = any(np.any(level[s] != 0) for s in task)
