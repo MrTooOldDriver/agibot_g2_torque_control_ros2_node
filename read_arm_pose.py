@@ -162,8 +162,8 @@ def sample(state, kin, status=None):
         out[side] = {"joints": dict(zip(ARMS[sl], q[sl].tolist())), "frame": frame,
                      **pose_dict(kin.frame_pose(frame))}
     if status is not None:
-        out["control_mode"] = int(_field(status, "control_mode"))
         try:  # untested on the real binding: an unexpected layout must not stop the reading
+            out["control_mode"] = int(_field(status, "control_mode"))
             out["robot_frames"] = robot_frames(status, kin)
         except (AttributeError, KeyError, TypeError, ValueError) as e:
             out["robot_frames_error"] = repr(e)
@@ -191,7 +191,8 @@ def print_sample(s):
         print(f"    rpy (rad)            {vec(a['rpy'])}")
         print(f"    rpy (deg)            {vec([math.degrees(x) for x in a['rpy']], 2)}")
     if "robot_frames_error" in s:
-        print(f"robot-reported poses: unreadable frame_poses ({s['robot_frames_error']})")
+        print("robot-reported poses: unreadable motion control status "
+              f"({s['robot_frames_error']})")
         return
     frames = s.get("robot_frames")
     if frames is None:
@@ -248,23 +249,31 @@ def main():
             return 1
         print(f"urdf: {urdf}", file=log)
 
-        warned = False
+        warned = set()   # warnings already printed, once each in --rate mode
         while True:
             try:
                 state = robot.get_joint_states()
+            except (TimeoutError, ValueError, RuntimeError) as e:  # GDK read failures
+                print(f"reading the joint states failed: {e}", file=sys.stderr)
+                return 2
+            try:  # optional: only the control mode and the robot-reported poses need it
                 status = robot.get_motion_control_status()
+            except (TimeoutError, ValueError, RuntimeError) as e:
+                status = None
+                if "status" not in warned:
+                    print(f"warning: get_motion_control_status() failed ({e}); printing the URDF "
+                          "poses only", file=sys.stderr)
+                    warned.add("status")
+            try:
                 s = sample(state, kin, status)
             except KeyError as e:
                 print(e.args[0] if e.args else e, file=sys.stderr)
                 return 2
-            except (TimeoutError, ValueError, RuntimeError) as e:  # GDK read failures
-                print(f"reading the robot state failed: {e}", file=sys.stderr)
-                return 2
-            if s["missing_waist"] and not warned:
+            if s["missing_waist"] and "waist" not in warned:
                 print(f"warning: the joint states miss the waist joints {s['missing_waist']}; the "
                       "model takes them as 0, so the poses are off if the waist is not at 0",
                       file=sys.stderr)
-                warned = True
+                warned.add("waist")
             if args.json:
                 print(json.dumps(s), flush=True)
             else:

@@ -78,19 +78,6 @@ sudo docker/run.sh ros2 topic pub -r 500 --qos-reliability best_effort \
   /g2_torque_subscriber/left/external_torques std_msgs/msg/Float64MultiArray "{data: [0, 0, 0, 0, 0, 0, 0]}"
 ```
 
-To read the current joint positions and end-effector poses of both arms, run
-`read_arm_pose.py` on the robot's computer, outside the container, with the GDK environment of
-[how_to_run_torque_control_demo.md](how_to_run_torque_control_demo.md). Like
-`joint_torque_demo.py`, it needs Pinocchio and numpy. It only reads: it never changes the control
-mode or sends a command. The pose is the URDF forward kinematics of the flange (`arm_l_end_link` /
-`arm_r_end_link`) in `base_link`. The script also prints the poses that the robot's motion
-controller reports, with their difference from the URDF.
-
-```bash
-python3 read_arm_pose.py                 # once; --rate 10 repeats until Ctrl+C, --json for logging
-python3 read_arm_pose.py --frames gripper_l_base_link gripper_r_base_link   # other URDF frames
-```
-
 - **The robot build fails on missing GDK headers:** copy
   `agibot_gdk/app/gdk/build_dep/cpp/aarch64/include` from the PC. It is the same GDK version
   (`snap-direct-torque-mode-1102-1`).
@@ -101,6 +88,24 @@ python3 read_arm_pose.py --frames gripper_l_base_link gripper_r_base_link   # ot
   the robot.
 - **To skip sudo:** `sudo usermod -aG docker agi`, then log in again. The container still runs as
   root. Membership in the `docker` group is root-equivalent anyway.
+
+### Read the arm joint positions and end-effector poses
+
+`read_arm_pose.py` prints the current joint positions and end-effector poses of both arms. It
+only reads: it never changes the control mode or sends a command. The pose is the URDF forward
+kinematics of the flange (`arm_l_end_link` / `arm_r_end_link`) in `base_link`. The script also
+prints the poses that the robot's motion controller reports, with their difference from the URDF.
+It has been run only against the fake GDK on the PC, not yet on the robot.
+
+Run it on the robot's computer, outside the container, after the environment steps of
+[how_to_run_torque_control_demo.md](how_to_run_torque_control_demo.md) (`sudo su`, `env.sh` and
+the two exports). Like `joint_torque_demo.py`, it needs Pinocchio and numpy.
+
+```bash
+cd /home/agi/g2_torque                   # the rsync'ed repo
+python3 read_arm_pose.py                 # once; --rate 10 repeats until Ctrl+C, --json for logging
+python3 read_arm_pose.py --frames gripper_l_base_link gripper_r_base_link   # other URDF frames
+```
 
 ## Check the robot connection (dev PC)
 
