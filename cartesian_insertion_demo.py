@@ -134,7 +134,8 @@ ARM_MODE = {"left": "insert", "right": "hold"}
 # 7 joint angles (rad, joints 1 to 7) per arm, or None to leave that arm where it is. The script
 # prints the current angles in this form at every start: set the pose by hand, run the script
 # once, and paste them here.
-START_POSE = {"left": None, "right": None}
+START_POSE = {"left": [+1.809, -1.294, -1.768, -1.674, +1.280, -0.093, +0.013],
+              "right": None}
 START_POSE_SPEED = 0.2   # rad/s, joint speed of the planned move (robot.move_arm_joint)
 START_POSE_TOL = 0.02    # rad, refuse to go on if a joint ends farther than this from START_POSE
 START_POSE_SETTLE = 3.0  # s, wait at most this long for the arms to reach the pose and rest
