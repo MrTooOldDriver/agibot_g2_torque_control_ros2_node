@@ -16,7 +16,8 @@ smoke test.
 
 The top-level `joint_torque_demo.py` (vendor example the torque handling follows) and
 `zero_torque_joint_check.py` (standalone GDK-only hand-guided joint mapping and effort check, no
-ROS) are scripts, not part of the package.
+ROS) are scripts, not part of the package. So are the Cartesian demos and `read_arm_pose.py`
+(read-only: arm joint positions and URDF end-effector poses, plus the poses the robot reports).
 
 ## Build, run, test
 
