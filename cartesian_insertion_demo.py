@@ -93,6 +93,12 @@ with an invalid gripper target as a whole, arm torques included, and the torque 
 (get_end_state() is too slow to call there), so each gripper step lasts the ramp plus
 GRIPPER_SETTLE s.
 
+--no_gripper_action: the script leaves the grippers alone. It skips the get_end_state() check
+(so any end effector, or none, will do), sends no gripper target in the torque stream (the robot
+keeps its last one), and the "insert" task drops the open and close steps: the triangle holds the
+start pose for the soft start (and the levelling roll with LEVEL_FINGERS), then the move starts
+after Enter (or right away with WAIT_FOR_ENTER = False), then the end pose is held until Ctrl+C.
+
 Joint limits and safety: as in cartesian_torque_control_demo.py (limit wall and stop on all 14 arm
 joints, joint speed guard, start mismatch guard, held-arm guard). At startup the script also
 checks that the wall beats the largest torque the clipped forces can make, and refuses an end pose
@@ -104,10 +110,11 @@ The gripper keeps its last target, so a closed gripper stays closed on the part.
 
 Run from this directory, in a terminal (Enter needs a tty unless WAIT_FOR_ENTER = False). Set
 START_POSE and END_OFFSET for your task first. The robot moves, so keep the area around it clear:
-  python3 cartesian_insertion_demo.py [urdf_path]
+  python3 cartesian_insertion_demo.py [urdf_path] [--no_gripper_action]
 Without urdf_path it uses the default of joint_torque_demo.py (genie_g2_crs_omnipicker.urdf).
 """
 
+import argparse
 import os
 import select
 import signal
@@ -145,8 +152,8 @@ REST_VEL = 0.05          # rad/s, the arms rest when every arm joint is slower t
 # End pose: an offset (m) of the triangle centre in base_link axes (x forward, y left, z up) from
 # its start, or the absolute flange (arm_<l|r>_end_link) position [x, y, z] in base_link (m) in
 # END_POSITION[side]. Mirror a y offset for the right arm.
-END_OFFSET = {"left": np.array([0.0, 0.0, -0.10]),     # 5 cm straight down
-              "right": np.array([0.0, 0.0, -0.10])}
+END_OFFSET = {"left": np.array([0.0, 0.0, -0.20]),     # 5 cm straight down
+              "right": np.array([0.0, 0.0, -0.20])}
 END_POSITION = {"left": None, "right": None}
 # Turn of the gripper from the start to the end pose, about the triangle centre: a rotation vector
 # (rad) in base_link axes. 0 keeps the orientation.
@@ -475,17 +482,20 @@ def move_to_start_pose(robot, dyn, q_now, q_lo, q_hi, old_mode):
     return None
 
 
-def check_settings(task):
-    """Problems with the settings above, as messages (empty if none)."""
+def check_settings(task, gripper):
+    """Problems with the settings above, as messages (empty if none). gripper: False skips the
+    gripper settings (--no_gripper_action)."""
     problems = []
     if not task:
         problems.append("no arm is 'insert' in ARM_MODE")
-    lo, hi = GRIPPER_RANGE
-    for name, value in (("GRIPPER_OPEN", GRIPPER_OPEN), ("GRIPPER_CLOSE", GRIPPER_CLOSE)):
-        if not lo <= value <= hi:
-            problems.append(f"{name}={value} is outside the omnipicker travel [{lo}, {hi}]")
-    if GRIPPER_SPEED <= 0 or GRIPPER_SETTLE < 0 or GRIPPER_SEND_EVERY < 1:
-        problems.append("need GRIPPER_SPEED > 0, GRIPPER_SETTLE >= 0, GRIPPER_SEND_EVERY >= 1")
+    if gripper:
+        lo, hi = GRIPPER_RANGE
+        for name, value in (("GRIPPER_OPEN", GRIPPER_OPEN), ("GRIPPER_CLOSE", GRIPPER_CLOSE)):
+            if not lo <= value <= hi:
+                problems.append(f"{name}={value} is outside the omnipicker travel [{lo}, {hi}]")
+        if GRIPPER_SPEED <= 0 or GRIPPER_SETTLE < 0 or GRIPPER_SEND_EVERY < 1:
+            problems.append("need GRIPPER_SPEED > 0, GRIPPER_SETTLE >= 0, "
+                            "GRIPPER_SEND_EVERY >= 1")
     if min(K_SPRING, D_DAMPER, MAX_FORCE, K_TIP, D_TIP, MAX_TIP_FORCE) < 0:
         problems.append("gains and limits must be >= 0")
     if MOVE_TIME <= 0 or OPEN_WAIT < 0 or LEVEL_TIME <= 0:
@@ -518,13 +528,14 @@ def check_settings(task):
     return problems
 
 
-def run(robot, urdf):
+def run(robot, urdf, gripper=True):
+    """gripper: False never reads or commands the grippers (--no_gripper_action)."""
     if set(ARM_MODE) != set(SIDES) or any(m not in MODES for m in ARM_MODE.values()):
         print(f"ARM_MODE must map 'left' and 'right' to one of {MODES}", file=sys.stderr)
         return 1
     task = [s for s in SIDES if ARM_MODE[s] == "insert"]
     hold = [s for s in SIDES if ARM_MODE[s] == "hold"]
-    problems = check_settings(task)
+    problems = check_settings(task, gripper)
     if problems:
         for p in problems:
             print(p, file=sys.stderr)
@@ -638,12 +649,14 @@ def run(robot, urdf):
         return k_wall * (depth_lo - depth_hi) - inside * d_wall * dq, d_lo, d_hi
 
     # ---- Grippers of the "insert" arms: joint name and position, before mode 9. ----
-    try:
-        grippers = read_grippers(robot, task)
-    except RuntimeError as e:
-        print(f"{e}; not starting", file=sys.stderr)
-        return 1
-    g_start = {s: clamp_gripper(grippers[s][1]) for s in task}  # first ramp starts here
+    grippers, g_start = {}, {}
+    if gripper:
+        try:
+            grippers = read_grippers(robot, task)
+        except RuntimeError as e:
+            print(f"{e}; not starting", file=sys.stderr)
+            return 1
+        g_start = {s: clamp_gripper(grippers[s][1]) for s in task}  # first ramp starts here
 
     # ---- Start, levelling and end poses of the "insert" arms. ----
     # c: triangle centre in base_link. R_start: flange rotation at start. level: rotation vector
@@ -712,10 +725,15 @@ def run(robot, urdf):
             print(f"{side} end pose puts the flange {d_end:.3f} m from the shoulder, out of reach "
                   f"(arm length {reach:.3f} m x {REACH_MARGIN})", file=sys.stderr)
             return 1
-    print(f"gripper: open {GRIPPER_OPEN}, close {GRIPPER_CLOSE} rad at {GRIPPER_SPEED} rad/s, "
-          f"settle {GRIPPER_SETTLE} s; move {MOVE_TIME} s; "
-          + ("Enter starts the close and the move" if WAIT_FOR_ENTER else
-             f"timed steps (open {OPEN_WAIT} s)"))
+    if gripper:
+        print(f"gripper: open {GRIPPER_OPEN}, close {GRIPPER_CLOSE} rad at {GRIPPER_SPEED} rad/s, "
+              f"settle {GRIPPER_SETTLE} s; move {MOVE_TIME} s; "
+              + ("Enter starts the close and the move" if WAIT_FOR_ENTER else
+                 f"timed steps (open {OPEN_WAIT} s)"))
+    else:
+        print(f"gripper: not commanded (--no_gripper_action); move {MOVE_TIME} s; "
+              + ("Enter starts the move" if WAIT_FOR_ENTER else
+                 "the move starts after the soft start"))
 
     # ---- The mode to restore was read before the start-pose move: it must not have changed. ----
     mode_now = robot.get_motion_control_status().control_mode
@@ -725,14 +743,18 @@ def run(robot, urdf):
         return 1
 
     # ---- Task sequence. Steps advance on time (and Enter), never on gripper feedback. ----
+    # With the gripper: open, wait_close, close, wait_move, move, done. Without it (first step
+    # "start", the soft start and levelling at the start pose): start, wait_move, move, done.
     levelling = any(np.any(level[s] != 0) for s in task)
-    t_open = max(SOFT_START + (LEVEL_TIME if levelling else 0.0),
-                 max(abs(GRIPPER_OPEN - g_start[s]) for s in task) / GRIPPER_SPEED
-                 + GRIPPER_SETTLE)
+    first = "open" if gripper else "start"
+    t_open = SOFT_START + (LEVEL_TIME if levelling else 0.0)
+    if gripper:
+        t_open = max(t_open, max(abs(GRIPPER_OPEN - g_start[s]) for s in task) / GRIPPER_SPEED
+                     + GRIPPER_SETTLE)
     t_close = abs(GRIPPER_CLOSE - GRIPPER_OPEN) / GRIPPER_SPEED + GRIPPER_SETTLE
     enter, loop_done = threading.Event(), threading.Event()
     state = {"frames": 0, "t": 0.0, "rc": 0, "prev_tau": None,
-             "step": "open", "t_step": 0.0, "status_now": True}
+             "step": first, "t_step": 0.0, "status_now": True}
 
     def go(step, t):
         """Enter a step of the sequence at time t and say so."""
@@ -744,19 +766,21 @@ def run(robot, urdf):
         elif step == "close":
             msg = "closing the gripper"
         elif step == "wait_move":
-            msg = ("gripper closed: press Enter to move to the end pose" if WAIT_FOR_ENTER
-                   else "gripper closed")
+            msg = "gripper closed" if gripper else "at the start pose"
+            if WAIT_FOR_ENTER:
+                msg += ": press Enter to move to the end pose"
         elif step == "move":
             msg = f"moving to the end pose in {MOVE_TIME:g} s"
         else:
-            msg = "move done, holding the end pose; Ctrl+C to stop (the gripper stays closed)"
+            msg = ("move done, holding the end pose; Ctrl+C to stop"
+                   + (" (the gripper stays closed)" if gripper else ""))
         print(f"[t={t:.1f}s] {msg}", flush=True)
 
     def advance(t):
         """Next step once the current one is over. One transition per frame at most."""
         step, tau = state["step"], t - state["t_step"]
-        if step == "open" and tau >= t_open:
-            go("wait_close", t)
+        if step == first and tau >= t_open:
+            go("wait_close" if gripper else "wait_move", t)
         elif step == "wait_close" and (enter.is_set() if WAIT_FOR_ENTER else tau >= OPEN_WAIT):
             go("close", t)
         elif step == "close" and tau >= t_close:
@@ -782,10 +806,10 @@ def run(robot, urdf):
     def reference(side, step, tau):
         """(c_d, v_d, R_d, w_d): target of the triangle centre and of the flange orientation.
 
-        Open step: the start pose, with the levelling roll after the soft start. Then the start
-        pose (levelled), the minimum-jerk path, and the end pose.
+        Open (or start) step: the start pose, with the levelling roll after the soft start. Then
+        the start pose (levelled), the minimum-jerk path, and the end pose.
         """
-        if step == "open":
+        if step == first:
             s, ds, _ = quintic(0.0, 1.0, LEVEL_TIME, tau - SOFT_START)
             return c_start[side], zero3, pin.exp3(s * level[side]) @ R_start[side], ds * level[side]
         if step == "move":
@@ -861,9 +885,10 @@ def run(robot, urdf):
         state["prev_tau"] = tau
         req.joint_efforts = [float(x) for x in tau]
 
-        # Gripper targets of the "insert" arms, every GRIPPER_SEND_EVERY frames.
-        grip = {s: gripper_target(s, step, tau_step) for s in task}
-        if state["frames"] % GRIPPER_SEND_EVERY == 0:
+        # Gripper targets of the "insert" arms, every GRIPPER_SEND_EVERY frames (none without
+        # the gripper).
+        grip = {s: gripper_target(s, step, tau_step) for s in task} if gripper else {}
+        if gripper and state["frames"] % GRIPPER_SEND_EVERY == 0:
             req.end_effector_joint_names = [grippers[s][0] for s in task]
             req.end_effector_joint_positions = [grip[s] for s in task]
 
@@ -903,15 +928,18 @@ def run(robot, urdf):
             by_name = {s["name"]: s for s in frame["states"]}
             parts = [f"t={t:.1f}s {step}"]
             for side, (_, c, c_d, R, R_d, f_c, moment) in task_state.items():
-                g_name = grippers[side][0]
-                g_meas = (f" (frame {by_name[g_name]['position']:+.3f})" if g_name in by_name
-                          else "")
+                g_text = ""
+                if gripper:
+                    g_name = grippers[side][0]
+                    g_text = f" gripper {grip[side]:+.3f}" + (
+                        f" (frame {by_name[g_name]['position']:+.3f})" if g_name in by_name
+                        else "")
                 parts.append(f"{side}: |c_d-c|={np.linalg.norm(c_d - c) * 1000:.1f} mm "
                              f"|c_end-c|={np.linalg.norm(c_end[side] - c) * 1000:.1f} mm "
                              f"rot err {np.degrees(rot_angle(R_d @ R.T)):.2f} deg "
                              f"finger tilt {np.degrees(tilt(R)):+.1f} deg "
-                             f"|F|={np.linalg.norm(f_c):.2f} N |M|={np.linalg.norm(moment):.2f} Nm "
-                             f"gripper {grip[side]:+.3f}{g_meas}")
+                             f"|F|={np.linalg.norm(f_c):.2f} N |M|={np.linalg.norm(moment):.2f} Nm"
+                             + g_text)
             dist = np.minimum(d_lo, d_hi)
             k = int(np.argmin(dist))
             parts.append(f"closest limit: {ARMS[k]} {dist[k]:.3f} rad")
@@ -932,8 +960,9 @@ def run(robot, urdf):
     try:
         robot.set_control_mode(MODE_JOINT_TORQUE)
         robot.wait_control_mode(MODE_JOINT_TORQUE, 500)
-        print("running: opening the gripper at the start pose; Ctrl+C stops at any time",
-              flush=True)
+        print("running: " + ("opening the gripper at the start pose" if gripper
+                             else "holding the start pose (gripper not commanded)")
+              + "; Ctrl+C stops at any time", flush=True)
         robot.joint_torque_control(callback, state_timeout_ms=100)
         # The stream is already ended here, no joint_torque_end() needed.
     except (TimeoutError, ValueError, RuntimeError) as e:  # GDK read/write/mode failures
@@ -951,11 +980,21 @@ def run(robot, urdf):
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Gripper insertion task on a Cartesian spring-damper triangle (GDK direct "
+                    "torque control). The robot moves: set START_POSE and END_OFFSET first.")
+    parser.add_argument("urdf_path", nargs="?", default=DEFAULT_URDF,
+                        help="URDF of the robot (default: the confirmed genie_g2_crs_omnipicker; "
+                             "\"\" uses the robot's reported urdf_type, not the right model)")
+    parser.add_argument("--no_gripper_action", action="store_true",
+                        help="never read or command the grippers; the task skips the open and "
+                             "close steps")
+    args = parser.parse_args()
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
     gdk.gdk_init()
     try:
-        return run(gdk.Robot(), sys.argv[1] if len(sys.argv) > 1 else DEFAULT_URDF)
+        return run(gdk.Robot(), args.urdf_path, gripper=not args.no_gripper_action)
     finally:
         gdk.gdk_release()
 
